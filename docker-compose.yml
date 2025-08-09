@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  valkey:
+    image: valkey/valkey:8
+    container_name: pebble-bench-valkey
+    ports:
+      - "6379:6379"
+    command: valkey-server --appendonly yes
+    volumes:
+      - valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+volumes:
+  valkey_data:
