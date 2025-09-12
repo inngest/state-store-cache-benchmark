@@ -6,7 +6,7 @@ gen:
 
 bench:
 	@echo "Running benchmarks..."
-	go test -bench=. -tags=bench -benchtime=5s -count=3
+	go test -bench=. -tags=bench -benchtime=5s -count=3 -benchmem
 
 pebble:
 	@echo "Running PebbleDB benchmarks..."
@@ -34,7 +34,7 @@ down:
 
 bench_all:
 	@echo "Running benchmarks with different worker counts..."
-	@for workers in 1 5 20 100; do \
+	@for workers in 1 5 20; do \
 		echo ""; \
 		echo "==================== $$workers WORKERS ===================="; \
 		NUM_WORKERS=$$workers $(MAKE) bench; \

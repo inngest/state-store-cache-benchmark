@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/ristretto/v2"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/redis/rueidis"
@@ -61,6 +62,9 @@ func TestDeterministicBehavior(t *testing.T) {
 		}},
 		{"LargeCache", func() ([]string, int) {
 			return runMiniPebbleBenchmark(t, &pebble.Options{Cache: pebble.NewCache(detTestLargeCacheSize)}, sharedData)
+		}},
+		{"BadgerDefault", func() ([]string, int) {
+			return runMiniBadgerBenchmark(t, sharedData)
 		}},
 		{"Ristretto", func() ([]string, int) {
 			return runMiniRistrettoBenchmark(t, sharedData)
@@ -635,6 +639,126 @@ func runMiniRedisBenchmark(t *testing.T, data *benchmarkData) ([]string, int) {
 			keys = append(keys, key)
 		}
 		cursor = scanData.Cursor
+	}
+
+	sort.Strings(keys) // Sort for consistent comparison
+
+	fmt.Printf("  Final result: %d keys in database\n", len(keys))
+
+	return keys, len(keys)
+}
+
+// BadgerDB benchmark that mirrors BenchmarkBadgerDefault
+func runMiniBadgerBenchmark(t *testing.T, data *benchmarkData) ([]string, int) {
+	dir, err := os.MkdirTemp("", "badger-bench-deterministic-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	opts := badger.DefaultOptions(dir).WithLogger(nil)
+	db, err := badger.Open(opts)
+	if err != nil {
+		t.Fatalf("Failed to open BadgerDB: %v", err)
+	}
+	defer db.Close()
+
+	// Create deterministic generators using configurable seeds
+	zipf := &ZipfGenerator{
+		zipf: rand.NewZipf(rand.New(rand.NewSource(detTestZipfSeed)), zipfS, zipfV, uint64(detTestNumKeys-1)),
+	}
+	// Use *rand.Rand for operation types to match original benchmark exactly
+	opRand := rand.New(rand.NewSource(detTestOpRandSeed))
+
+	fmt.Printf("  Using seeds: zipf=%d, opRand=%d\n", detTestZipfSeed, detTestOpRandSeed)
+
+	// Track operations for debugging
+	var writes, deletes, reads int
+
+	for i := 0; i < detTestNumOps; i++ {
+		keyIdx := zipf.Next()
+		key := data.keys[keyIdx]
+
+		// Use Float64() to match original benchmark exactly
+		opType := opRand.Float64()
+
+		if opType < deleteRatio {
+			// Delete
+			err := db.Update(func(txn *badger.Txn) error {
+				return txn.Delete(key)
+			})
+			if err != nil {
+				t.Errorf("Failed to delete key: %v", err)
+			}
+			deletes++
+		} else if opType < deleteRatio+updateRatio {
+			// Write
+			value := data.values[keyIdx]
+			err := db.Update(func(txn *badger.Txn) error {
+				return txn.Set(key, value)
+			})
+			if err != nil {
+				t.Errorf("Failed to set key: %v", err)
+			}
+			writes++
+		} else {
+			// Read
+			err := db.View(func(txn *badger.Txn) error {
+				item, err := txn.Get(key)
+				if err != nil {
+					if err == badger.ErrKeyNotFound {
+						return nil
+					}
+					return err
+				}
+				return item.Value(func(val []byte) error {
+					// Just consume the value
+					_ = val
+					return nil
+				})
+			})
+			if err != nil {
+				t.Errorf("Failed to get key: %v", err)
+			}
+			reads++
+		}
+	}
+
+	fmt.Printf("  Operations: %d writes, %d deletes, %d reads\n", writes, deletes, reads)
+
+	// Debug: Check how many unique keys were accessed
+	uniqueKeysAccessed := make(map[string]bool)
+
+	// Re-run the same sequence to track unique keys (since we use same seeds)
+	zipfDebug := &ZipfGenerator{
+		zipf: rand.NewZipf(rand.New(rand.NewSource(detTestZipfSeed)), zipfS, zipfV, uint64(detTestNumKeys-1)),
+	}
+
+	for i := 0; i < detTestNumOps; i++ {
+		keyIdx := zipfDebug.Next()
+		key := data.keys[keyIdx]
+		uniqueKeysAccessed[string(key)] = true
+	}
+
+	fmt.Printf("  Unique keys accessed: %d out of %d total keys\n", len(uniqueKeysAccessed), detTestNumKeys)
+	fmt.Printf("  Expected remaining keys (writes - deletes): %d, actual: waiting...\n", writes-deletes)
+
+	// Collect all keys in the database using BadgerDB iterator
+	var keys []string
+	err = db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+
+		for it.Rewind(); it.Valid(); it.Next() {
+			item := it.Item()
+			key := make([]byte, len(item.Key()))
+			copy(key, item.Key())
+			keys = append(keys, string(key))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Failed to iterate BadgerDB: %v", err)
 	}
 
 	sort.Strings(keys) // Sort for consistent comparison

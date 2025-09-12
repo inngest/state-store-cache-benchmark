@@ -11,6 +11,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/ristretto/v2"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/redis/rueidis"
@@ -20,7 +21,7 @@ import (
 var goroutineCounter int64
 
 const (
-	updateRatio = 0.20  
+	updateRatio = 0.20
 	deleteRatio = 0.1
 
 	// Reproducibility configuration
@@ -30,7 +31,7 @@ const (
 	// zipfS = 1.01 → Mild skew (60/40 distribution)
 	// zipfS = 1.1  → Strong skew (~80/20 distribution)
 	// zipfS = 1.5  → Extreme skew (95/5 distribution)
-	zipfS    = 1.005   // Zipf parameter s (higher = more skewed)
+	zipfS    = 1.005 // Zipf parameter s (higher = more skewed)
 	zipfV    = 1.0   // Zipf parameter v (usually keep at 1.0)
 	zipfSeed = 12345 // Fixed seed for reproducible results (only used if deterministicSeeding = true)
 )
@@ -402,7 +403,7 @@ func BenchmarkRedisWithRistretto(b *testing.B) {
 					if result.Error() == nil {
 						value, _ := result.AsBytes()
 						if value != nil {
-					atomic.AddInt64(&cacheMisses, 1)
+							atomic.AddInt64(&cacheMisses, 1)
 							cache.Set(keyStr, value, 1)
 						}
 					} else if !rueidis.IsRedisNil(result.Error()) {
@@ -550,7 +551,7 @@ func BenchmarkRedisWithHashicorpLRU(b *testing.B) {
 					result := client.Do(ctx, client.B().Get().Key(keyStr).Build())
 					if result.Error() == nil {
 						value, _ := result.AsBytes()
-					atomic.AddInt64(&cacheMisses, 1)
+						atomic.AddInt64(&cacheMisses, 1)
 						if value != nil {
 							cache.Add(keyStr, value)
 						}
@@ -727,4 +728,140 @@ func BenchmarkRueidis(b *testing.B) {
 		b.ReportMetric(writeMBperSec, "write-MB/s")
 	}
 
+}
+
+func BenchmarkBadgerDefault(b *testing.B) {
+	data := generateBenchmarkData()
+
+	dir, err := os.MkdirTemp("", "badger-bench-*")
+	if err != nil {
+		b.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	opts := badger.DefaultOptions(dir).WithLogger(nil)
+	db, err := badger.Open(opts)
+	if err != nil {
+		b.Fatalf("Failed to open BadgerDB: %v", err)
+	}
+	defer db.Close()
+
+	// Operation timing metrics
+	var (
+		readCount, writeCount, deleteCount int64
+		readTime, writeTime, deleteTime    int64 // in nanoseconds
+		writtenBytes                       int64 // total bytes written
+	)
+
+	// Set parallelism to desired number of workers
+	b.SetParallelism(getNumWorkers())
+
+	// Reset counter for deterministic seeding if enabled
+	if deterministicSeeding {
+		atomic.StoreInt64(&goroutineCounter, 0)
+	}
+
+	b.ResetTimer()
+	start := time.Now()
+
+	b.RunParallel(func(pb *testing.PB) {
+		// Create Zipf generator with optional deterministic seeding
+		var goroutineID int64
+		if deterministicSeeding {
+			goroutineID = atomic.AddInt64(&goroutineCounter, 1)
+		} else {
+			goroutineID = rand.Int63()
+		}
+		zipf := NewZipfGenerator(zipfSeed+goroutineID, uint64(numKeys-1))
+
+		// Create deterministic random generator for operation types
+		var opRand *rand.Rand
+		if deterministicSeeding {
+			opRand = rand.New(rand.NewSource(zipfSeed + goroutineID + 1000))
+		} else {
+			opRand = rand.New(rand.NewSource(rand.Int63()))
+		}
+
+		for pb.Next() {
+			// Pick a Zipf-distributed key (hot keys accessed more frequently)
+			keyIdx := zipf.Next()
+			key := data.keys[keyIdx]
+
+			opType := opRand.Float64()
+
+			if opType < deleteRatio {
+				opStart := time.Now()
+				err := db.Update(func(txn *badger.Txn) error {
+					return txn.Delete(key)
+				})
+				if err != nil {
+					b.Errorf("Failed to delete key: %v", err)
+					return
+				}
+				atomic.AddInt64(&deleteTime, time.Since(opStart).Nanoseconds())
+				atomic.AddInt64(&deleteCount, 1)
+			} else if opType < deleteRatio+updateRatio {
+				value := data.getValueForKey(keyIdx)
+				opStart := time.Now()
+				err := db.Update(func(txn *badger.Txn) error {
+					return txn.Set(key, value)
+				})
+				db.IndexCacheMetrics()
+				if err != nil {
+					b.Errorf("Failed to set key: %v", err)
+					return
+				}
+				atomic.AddInt64(&writeTime, time.Since(opStart).Nanoseconds())
+				atomic.AddInt64(&writeCount, 1)
+				atomic.AddInt64(&writtenBytes, int64(len(value)))
+			} else {
+				opStart := time.Now()
+				err := db.View(func(txn *badger.Txn) error {
+					item, err := txn.Get(key)
+					if err != nil {
+						if err == badger.ErrKeyNotFound {
+							return nil
+						}
+						return err
+					}
+					return item.Value(func(val []byte) error {
+						// Just consume the value
+						_ = val
+						return nil
+					})
+				})
+				if err != nil {
+					b.Errorf("Failed to get key: %v", err)
+					return
+				}
+				atomic.AddInt64(&readTime, time.Since(opStart).Nanoseconds())
+				atomic.AddInt64(&readCount, 1)
+			}
+		}
+	})
+
+	// Calculate and report ops/sec first (most important metric)
+	duration := time.Since(start)
+	opsPerSec := float64(b.N) / duration.Seconds()
+	b.ReportMetric(opsPerSec, "ops/sec")
+
+	// Report per-operation average latencies
+	if readCount > 0 {
+		avgReadLatency := float64(readTime) / float64(readCount) / 1000000 // convert to ms
+		b.ReportMetric(avgReadLatency, "read-ms")
+	}
+	if writeCount > 0 {
+		avgWriteLatency := float64(writeTime) / float64(writeCount) / 1000000 // convert to ms
+		b.ReportMetric(avgWriteLatency, "write-ms")
+	}
+	if deleteCount > 0 {
+		avgDeleteLatency := float64(deleteTime) / float64(deleteCount) / 1000000 // convert to ms
+		b.ReportMetric(avgDeleteLatency, "delete-ms")
+	}
+
+	// Report write throughput
+	if writtenBytes > 0 {
+		writeMBperSec := float64(writtenBytes) / duration.Seconds() / (1024 * 1024)
+		b.ReportMetric(writeMBperSec, "write-MB/s")
+	}
 }
